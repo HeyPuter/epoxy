@@ -20,6 +20,7 @@ use crate::{
 	config::{RealIpHeader, SocketTransport, StatsEndpoint},
 	generate_stats,
 	listener::ServerStream,
+	puter::verify_relay_token,
 	registry::ClientKind,
 	transport::{self, WispTransport, WsStream},
 	upgrade::{is_upgrade_request, upgrade},
@@ -30,6 +31,8 @@ pub enum Routed {
 	Wisp {
 		transport: WispTransport,
 		v2: bool,
+		/// Authenticated by a relay token in the path.
+		authed: bool,
 	},
 	Wispnet {
 		transport: WispTransport,
@@ -69,6 +72,7 @@ pub async fn route(stream: ServerStream) -> anyhow::Result<Option<RouteResult>> 
 			routed: Routed::Wisp {
 				transport: Either::Right(transport::length_delimited(stream)),
 				v2: true,
+				authed: false,
 			},
 			real_ip: None,
 		})),
@@ -86,8 +90,15 @@ pub async fn route_stats(stream: ServerStream) -> anyhow::Result<()> {
 }
 
 enum UpgradeKind {
-	Wisp { v2: bool, wispnet: bool },
-	WsProxy { path: String, udp: bool },
+	Wisp {
+		v2: bool,
+		wispnet: bool,
+		authed: bool,
+	},
+	WsProxy {
+		path: String,
+		udp: bool,
+	},
 }
 
 struct Pending {
@@ -107,7 +118,10 @@ async fn route_http(stream: ServerStream) -> anyhow::Result<Option<RouteResult>>
 	Builder::new()
 		.serve_connection(
 			TokioIo::new(stream),
-			service_fn(move |req| std::future::ready(respond(req, &service_slot))),
+			service_fn(move |req| {
+				let slot = service_slot.clone();
+				async move { respond(req, &slot).await }
+			}),
 		)
 		.with_upgrades()
 		.await?;
@@ -132,9 +146,10 @@ async fn route_http(stream: ServerStream) -> anyhow::Result<Option<RouteResult>>
 		UpgradeKind::Wisp { wispnet: true, .. } => Routed::Wispnet {
 			transport: Either::Left(transport::wisp_websocket(ws)),
 		},
-		UpgradeKind::Wisp { v2, .. } => Routed::Wisp {
+		UpgradeKind::Wisp { v2, authed, .. } => Routed::Wisp {
 			transport: Either::Left(transport::wisp_websocket(ws)),
 			v2,
+			authed,
 		},
 		UpgradeKind::WsProxy { path, udp } => Routed::WsProxy { ws, path, udp },
 	};
@@ -144,7 +159,7 @@ async fn route_http(stream: ServerStream) -> anyhow::Result<Option<RouteResult>>
 
 type Body = Full<Bytes>;
 
-fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Response<Body>> {
+async fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Response<Body>> {
 	if !is_upgrade_request(&req) {
 		let stats_endpoint = CONFIG
 			.server
@@ -161,18 +176,45 @@ fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Response<B
 
 	trace!("received request {req:?}");
 
-	let path = req.uri().path();
-	let query = req.uri().query().unwrap_or_default();
+	let mut path = req.uri().path().to_string();
+	let query = req.uri().query().unwrap_or_default().to_string();
 	let protocol = req.headers().get(SEC_WEBSOCKET_PROTOCOL).cloned();
+
+	// PUTER: anything but the bare prefix carries a relay token as its first path segment
+	let mut authed = false;
+	if let Some(server) = CONFIG.wisp.puter_auth_server() {
+		if path != CONFIG.wisp.prefix.clone() + "/" {
+			let trimmed = path.strip_prefix('/').unwrap_or(&path);
+			let Some(token_loc) = trimmed.find('/') else {
+				debug!("sent non_ws_response to http client [no token found]");
+				return non_ws_resp();
+			};
+
+			if !verify_relay_token(server, &trimmed[..token_loc])
+				.await
+				.context("failed to verify relay token")?
+			{
+				debug!("sent non_ws_response to http client [token invalid]");
+				return Ok(Response::builder()
+					.status(StatusCode::UNAUTHORIZED)
+					.body(Body::new(CONFIG.server.non_ws_response.as_bytes().into()))?);
+			}
+
+			path = trimmed[token_loc..].to_string();
+			authed = true;
+		}
+	}
 
 	let kind = if path.ends_with(&(CONFIG.wisp.prefix.clone() + "/")) {
 		UpgradeKind::Wisp {
-			v2: protocol.is_some(),
+			// unauthenticated clients have to authenticate with the v2 password extension
+			v2: protocol.is_some() || (!authed && CONFIG.wisp.puter_auth_server().is_some()),
 			wispnet: CONFIG.wisp.has_wispnet() && query == "net",
+			authed,
 		}
 	} else if CONFIG.wisp.allow_wsproxy {
 		UpgradeKind::WsProxy {
-			path: path.to_string(),
+			path,
 			udp: query == "udp",
 		}
 	} else {
