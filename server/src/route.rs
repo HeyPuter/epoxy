@@ -65,6 +65,8 @@ pub struct RouteResult {
 	pub routed: Routed,
 	/// Client address from proxy headers, if enabled and present.
 	pub real_ip: Option<IpAddr>,
+	/// PUTER: the user of the relay token in the path, if any.
+	pub puter_user: Option<String>,
 }
 
 /// Reads one connection until it is either upgraded to a wisp/wsproxy client or closed. Plain
@@ -79,6 +81,7 @@ pub async fn route(stream: ServerStream) -> anyhow::Result<Option<RouteResult>> 
 				authed: false,
 			},
 			real_ip: None,
+			puter_user: None,
 		})),
 	}
 }
@@ -109,6 +112,7 @@ struct Pending {
 	upgrade: OnUpgrade,
 	kind: UpgradeKind,
 	real_ip: Option<IpAddr>,
+	puter_user: Option<String>,
 }
 
 /// Where the HTTP service leaves an accepted upgrade for [`route_http`] to pick up.
@@ -134,6 +138,7 @@ async fn route_http(stream: ServerStream) -> anyhow::Result<Option<RouteResult>>
 		upgrade,
 		kind,
 		real_ip,
+		puter_user,
 	}) = slot.lock().expect("route slot was poisoned").take()
 	else {
 		return Ok(None);
@@ -158,7 +163,11 @@ async fn route_http(stream: ServerStream) -> anyhow::Result<Option<RouteResult>>
 		UpgradeKind::WsProxy { path, udp } => Routed::WsProxy { ws, path, udp },
 	};
 
-	Ok(Some(RouteResult { routed, real_ip }))
+	Ok(Some(RouteResult {
+		routed,
+		real_ip,
+		puter_user,
+	}))
 }
 
 type Body = Full<Bytes>;
@@ -196,6 +205,7 @@ async fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Resp
 
 	// PUTER: anything but the bare prefix carries a relay token as its first path segment
 	let mut authed = false;
+	let mut puter_user = None;
 	if let Some(server) = puter_auth_server {
 		if path != CONFIG.wisp.prefix.clone() + "/" {
 			let trimmed = path.strip_prefix('/').unwrap_or(&path);
@@ -204,18 +214,19 @@ async fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Resp
 				return non_ws_resp();
 			};
 
-			if !verify_relay_token(server, &trimmed[..token_loc])
+			let Some(token) = verify_relay_token(server, &trimmed[..token_loc])
 				.await
 				.context("failed to verify relay token")?
-			{
+			else {
 				trace!("sent non_ws_response to http client [token invalid]");
 				return Ok(Response::builder()
 					.status(StatusCode::UNAUTHORIZED)
 					.body(Body::new(CONFIG.server.non_ws_response.as_bytes().into()))?);
-			}
+			};
 
 			path = trimmed[token_loc..].to_string();
 			authed = true;
+			puter_user = token.user;
 		}
 	}
 
@@ -257,6 +268,7 @@ async fn respond(mut req: Request<Incoming>, slot: &Slot) -> anyhow::Result<Resp
 		upgrade,
 		kind,
 		real_ip,
+		puter_user,
 	});
 
 	Ok(resp)

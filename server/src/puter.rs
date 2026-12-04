@@ -22,9 +22,23 @@ struct AuthRequest {
 struct AuthResponse {
 	#[serde(default)]
 	allow: bool,
+	/// The puter user the token belongs to; absent for guest tokens.
+	#[serde(default)]
+	user: Option<String>,
 }
 
-pub async fn verify_relay_token(endpoint: &Url, token: &str) -> anyhow::Result<bool> {
+/// An accepted relay token.
+#[derive(Debug, Clone)]
+pub struct VerifiedToken {
+	/// The puter user uuid usage is counted under, if the token has one.
+	pub user: Option<String>,
+}
+
+/// `None` if the auth server refused the token.
+pub async fn verify_relay_token(
+	endpoint: &Url,
+	token: &str,
+) -> anyhow::Result<Option<VerifiedToken>> {
 	let origin = endpoint.origin().ascii_serialization();
 
 	let res = REQWEST_CLIENT
@@ -41,7 +55,9 @@ pub async fn verify_relay_token(endpoint: &Url, token: &str) -> anyhow::Result<b
 		.await
 		.context("auth server gave invalid response")?;
 
-	Ok(res.allow)
+	Ok(res.allow.then(|| VerifiedToken {
+		user: res.user.filter(|x| !x.is_empty()),
+	}))
 }
 
 /// ID of Puter password protocol extension.
@@ -67,6 +83,9 @@ pub enum PuterPasswordProtocolExtension {
 		chosen_user: String,
 		/// The client's chosen password.
 		chosen_password: String,
+		/// The puter user the password (a relay token) belongs to, once verified. The client's
+		/// chosen user is not trusted.
+		verified_user: Option<String>,
 	},
 
 	/// Password protocol extension before the server INFO has been received.
@@ -99,13 +118,15 @@ impl ProtocolExtension for PuterPasswordProtocolExtension {
 			Self::ServerAfterClientInfo {
 				endpoint,
 				chosen_password,
+				verified_user,
 				..
 			} => {
-				if verify_relay_token(endpoint, chosen_password)
+				if let Some(token) = verify_relay_token(endpoint, chosen_password)
 					.await
 					.context("failed to verify relay token")
 					.map_err(|x| WispError::ExtensionImplError(x.into()))?
 				{
+					*verified_user = token.user;
 					Ok(None)
 				} else {
 					Ok(Some((
@@ -276,6 +297,7 @@ impl ProtocolExtensionBuilder for PuterPasswordProtocolExtensionBuilder {
 					endpoint,
 					chosen_user: user,
 					chosen_password: password,
+					verified_user: None,
 				}
 				.into())
 			}
@@ -297,5 +319,75 @@ impl ProtocolExtensionBuilder for PuterPasswordProtocolExtensionBuilder {
 				Err(WispError::ExtensionImplNotSupported)
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::convert::Infallible;
+
+	use http_body_util::Full;
+	use hyper::{server::conn::http1, service::service_fn, Response};
+	use hyper_util::rt::TokioIo;
+	use tokio::net::TcpListener;
+
+	use super::*;
+
+	/// An auth server on localhost answering every request with `status` and `body`.
+	async fn auth_server(status: u16, body: &'static str) -> Url {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}/verify", listener.local_addr().unwrap())
+			.parse()
+			.unwrap();
+		tokio::spawn(async move {
+			loop {
+				let (stream, _) = listener.accept().await.unwrap();
+				tokio::spawn(async move {
+					let service = service_fn(move |_| async move {
+						Ok::<_, Infallible>(
+							Response::builder()
+								.status(status)
+								.body(Full::new(Bytes::from_static(body.as_bytes())))
+								.unwrap(),
+						)
+					});
+					let _ = http1::Builder::new()
+						.serve_connection(TokioIo::new(stream), service)
+						.await;
+				});
+			}
+		});
+		url
+	}
+
+	async fn verify(status: u16, body: &'static str) -> Option<Option<String>> {
+		verify_relay_token(&auth_server(status, body).await, "token")
+			.await
+			.unwrap()
+			.map(|x| x.user)
+	}
+
+	#[tokio::test]
+	async fn verify_responses() {
+		assert_eq!(
+			verify(
+				200,
+				r#"{"allow": true, "user": "8c6d2a0e-3f1b-4b7e-9a51-0d2f6c7e1a9b"}"#
+			)
+			.await,
+			Some(Some("8c6d2a0e-3f1b-4b7e-9a51-0d2f6c7e1a9b".into()))
+		);
+		// guest tokens and auth servers that predate the field
+		assert_eq!(
+			verify(200, r#"{"allow": true, "user": null}"#).await,
+			Some(None)
+		);
+		assert_eq!(verify(200, r#"{"allow": true}"#).await, Some(None));
+		assert_eq!(
+			verify(200, r#"{"allow": true, "user": ""}"#).await,
+			Some(None)
+		);
+		assert_eq!(verify(200, r#"{"allow": false, "user": "u"}"#).await, None);
+		assert_eq!(verify(403, r#"{"error": "forbidden"}"#).await, None);
 	}
 }
