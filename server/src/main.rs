@@ -38,6 +38,8 @@ mod listener;
 #[doc(hidden)]
 mod push;
 #[doc(hidden)]
+mod puter;
+#[doc(hidden)]
 mod quota;
 #[doc(hidden)]
 mod read_ahead;
@@ -148,6 +150,9 @@ pub static RESOLVER: LazyLock<Resolver> = LazyLock::new(|| {
 		)
 	}
 });
+
+#[doc(hidden)]
+pub static REQWEST_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
 #[doc(hidden)]
 #[global_allocator]
@@ -394,7 +399,11 @@ async fn serve_client(stream: ServerStream, peer: PeerAddr) -> Result<()> {
 	);
 
 	match routed {
-		Routed::Wisp { transport, v2 } => Box::pin(handle_wisp(transport, v2, client)).await,
+		Routed::Wisp {
+			transport,
+			v2,
+			authed,
+		} => Box::pin(handle_wisp(transport, v2, authed, client)).await,
 		Routed::Wispnet { transport } => Box::pin(handle_wispnet(transport, client)).await,
 		Routed::WsProxy { ws, path, udp } => Box::pin(handle_wsproxy(ws, client, path, udp)).await,
 	}

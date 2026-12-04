@@ -5,7 +5,7 @@ pub mod wispnet;
 
 use std::sync::Arc;
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use event_listener::Event;
 use futures_util::{FutureExt, Sink, SinkExt, Stream, TryStreamExt};
 use log::{debug, trace};
@@ -155,9 +155,14 @@ fn password_user(mux: &ServerMux) -> Option<String> {
 pub async fn handle_wisp(
 	stream: WispTransport,
 	is_v2: bool,
+	is_authed: bool,
 	client: Arc<ClientEntry>,
 ) -> anyhow::Result<()> {
-	let (extensions, required) = CONFIG.wisp.to_opts().await?;
+	if CONFIG.wisp.puter_auth_server().is_some() && !is_authed && !is_v2 {
+		bail!("unauthed v1 connection");
+	}
+
+	let (extensions, required) = CONFIG.wisp.to_opts(is_authed).await?;
 	#[cfg(feature = "twisp")]
 	let twisp_map = twisp::new_map();
 	#[cfg(feature = "twisp")]

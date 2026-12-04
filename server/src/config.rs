@@ -12,6 +12,7 @@ use cfg_if::cfg_if;
 use clap::{Parser, ValueEnum};
 use log::{warn, LevelFilter};
 use regex::RegexSet;
+use reqwest::Url;
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use wisp_mux::{
 	extensions::{
@@ -25,7 +26,11 @@ use wisp_mux::{
 	MuxOptions, WispV2Handshake,
 };
 
-use crate::{handle::wisp::utils::get_certificates_from_paths, CLI, CONFIG, RESOLVER};
+use crate::{
+	handle::wisp::utils::get_certificates_from_paths,
+	puter::{PuterPasswordProtocolExtension, PuterPasswordProtocolExtensionBuilder},
+	CLI, CONFIG, RESOLVER,
+};
 
 pub const VERSION_STRING: &str = concat!(
 	"git ",
@@ -303,6 +308,9 @@ pub struct WispConfig {
 	#[serde(skip_serializing_if = "is_default_motd")]
 	/// Wisp version 2 MOTD extension message.
 	pub motd_extension: String,
+
+	/// PUTER: Auth server verify endpoint.
+	pub puter_auth_server: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -398,6 +406,8 @@ struct ConfigCache {
 	pub blocked_udp_hosts: RegexSet,
 
 	pub socks5_server: Option<SocketAddr>,
+
+	pub puter_auth_server: Option<Url>,
 }
 
 #[doc(hidden)]
@@ -430,6 +440,12 @@ static CONFIG_CACHE: LazyLock<ConfigCache> = LazyLock::new(|| ConfigCache {
 			.next()
 			.expect("failed to resolve socks5 server")
 	}),
+
+	puter_auth_server: CONFIG
+		.wisp
+		.puter_auth_server
+		.as_ref()
+		.map(|x| Url::parse(x).expect("failed to parse puter auth server")),
 });
 
 #[doc(hidden)]
@@ -437,7 +453,7 @@ pub async fn validate_config_cache() {
 	// constructs regexes
 	let _ = CONFIG_CACHE.allowed_ports;
 	// validates wisp config
-	CONFIG.wisp.to_opts().await.unwrap();
+	CONFIG.wisp.to_opts(false).await.unwrap();
 	assert!(
 		CONFIG.server.ipv6_user_prefix <= 128,
 		"server.ipv6_user_prefix must be at most 128"
@@ -566,6 +582,8 @@ impl Default for WispConfig {
 			certificate_extension_required: true,
 
 			motd_extension: default_motd(),
+
+			puter_auth_server: None,
 		}
 	}
 }
@@ -588,7 +606,15 @@ impl WispConfig {
 		}
 	}
 
-	pub async fn to_opts(&self) -> anyhow::Result<(Option<WispV2Handshake>, Vec<u8>)> {
+	#[doc(hidden)]
+	pub fn puter_auth_server(&self) -> Option<&Url> {
+		CONFIG_CACHE.puter_auth_server.as_ref()
+	}
+
+	pub async fn to_opts(
+		&self,
+		authed: bool,
+	) -> anyhow::Result<(Option<WispV2Handshake>, Vec<u8>)> {
 		if self.wisp_v2 {
 			let mut extensions: Vec<AnyProtocolExtensionBuilder> = Vec::new();
 			let mut required_extensions: Vec<u8> = Vec::new();
@@ -603,6 +629,20 @@ impl WispConfig {
 				extensions.push(AnyProtocolExtensionBuilder::new(
 					MotdProtocolExtensionBuilder::Server(self.motd_extension.clone()),
 				));
+			}
+
+			if !authed {
+				if let Some(auth_server) = self.puter_auth_server.as_deref() {
+					extensions.push(AnyProtocolExtensionBuilder::new(
+						PuterPasswordProtocolExtensionBuilder::new_server(
+							auth_server
+								.try_into()
+								.context("failed to parse puter auth server")?,
+							true,
+						),
+					));
+					required_extensions.push(PuterPasswordProtocolExtension::ID);
+				}
 			}
 
 			match self.auth_extension {
