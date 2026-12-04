@@ -8,7 +8,7 @@ use std::{
 	time::Duration,
 };
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use event_listener::Event;
 use futures_util::{FutureExt, Sink, SinkExt, Stream, TryStreamExt};
 use log::{error, trace};
@@ -168,9 +168,14 @@ fn password_user(mux: &ServerMux) -> Option<String> {
 pub async fn handle_wisp(
 	stream: WispTransport,
 	is_v2: bool,
+	is_authed: bool,
 	client: Arc<ClientEntry>,
 ) -> anyhow::Result<()> {
-	let (extensions, required) = match CONFIG.wisp.to_opts().await {
+	if CONFIG.wisp.puter_auth_server().is_some() && !is_authed && !is_v2 {
+		bail!("unauthed v1 connection");
+	}
+
+	let (extensions, required) = match CONFIG.wisp.to_opts(is_authed).await {
 		Ok(opts) => opts,
 		// not the client's fault, unlike the errors this returns
 		Err(err) => {
