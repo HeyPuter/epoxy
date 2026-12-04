@@ -143,8 +143,9 @@ pub async fn handle_wsproxy(
 	client: Arc<ClientEntry>,
 	path: String,
 	udp: bool,
+	puter_user: Option<String>,
 ) -> anyhow::Result<()> {
-	client.attach_user(None);
+	client.attach_user(puter_user);
 	let frontend = WsFrontend::new(ws);
 
 	if let Err(reason) = quota::admit(&client).await {

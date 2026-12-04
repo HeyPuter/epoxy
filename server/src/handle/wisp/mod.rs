@@ -19,6 +19,7 @@ use wisp_mux::{
 
 use crate::{
 	forward::{forward, ForwardEnd, Frontend},
+	puter::PuterPasswordProtocolExtension,
 	quota,
 	registry::{ClientEntry, Kick},
 	task_set::TaskSet,
@@ -148,10 +149,15 @@ async fn serve_mux_stream(ctx: Arc<WispCtx>, connect: ConnectPacket, mut stream:
 
 /// The authenticated password-extension user, if any. Invalid credentials fail the handshake.
 fn password_user(mux: &ServerMux) -> Option<String> {
-	match mux
-		.get_extensions()
-		.find_extension::<PasswordProtocolExtension>()?
+	let extensions = mux.get_extensions();
+	// PUTER: the user the relay token belongs to, never the one the client chose
+	if let Some(PuterPasswordProtocolExtension::ServerAfterClientInfo { verified_user, .. }) =
+		extensions.find_extension::<PuterPasswordProtocolExtension>()
 	{
+		return verified_user.clone();
+	}
+
+	match extensions.find_extension::<PasswordProtocolExtension>()? {
 		PasswordProtocolExtension::ServerAfterClientInfo {
 			chosen_user,
 			valid: true,
@@ -165,6 +171,7 @@ pub async fn handle_wisp(
 	stream: WispTransport,
 	is_v2: bool,
 	is_authed: bool,
+	puter_user: Option<String>,
 	client: Arc<ClientEntry>,
 ) -> anyhow::Result<()> {
 	if CONFIG.wisp.puter_auth_server().is_some() && !is_authed && !is_v2 {
@@ -186,7 +193,7 @@ pub async fn handle_wisp(
 	.await
 	.context("failed to create server multiplexor")?;
 
-	client.attach_user(password_user(&mux));
+	client.attach_user(puter_user.or_else(|| password_user(&mux)));
 	let id = client.id;
 
 	debug!(
