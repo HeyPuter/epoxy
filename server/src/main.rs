@@ -384,7 +384,12 @@ where
 
 #[doc(hidden)]
 async fn serve_client(stream: ServerStream, peer: PeerAddr) -> Result<()> {
-	let Some(RouteResult { routed, real_ip }) = Box::pin(route::route(stream)).await? else {
+	let Some(RouteResult {
+		routed,
+		real_ip,
+		puter_user,
+	}) = Box::pin(route::route(stream)).await?
+	else {
 		return Ok(());
 	};
 
@@ -403,8 +408,12 @@ async fn serve_client(stream: ServerStream, peer: PeerAddr) -> Result<()> {
 			transport,
 			v2,
 			authed,
-		} => Box::pin(handle_wisp(transport, v2, authed, client)).await,
-		Routed::Wispnet { transport } => Box::pin(handle_wispnet(transport, client)).await,
-		Routed::WsProxy { ws, path, udp } => Box::pin(handle_wsproxy(ws, client, path, udp)).await,
+		} => Box::pin(handle_wisp(transport, v2, authed, puter_user, client)).await,
+		Routed::Wispnet { transport } => {
+			Box::pin(handle_wispnet(transport, puter_user, client)).await
+		}
+		Routed::WsProxy { ws, path, udp } => {
+			Box::pin(handle_wsproxy(ws, client, path, udp, puter_user)).await
+		}
 	}
 }

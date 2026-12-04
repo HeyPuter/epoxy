@@ -151,8 +151,12 @@ pub async fn route_wispnet(server: u32, packet: ConnectPacket) -> Result<Upstrea
 	})
 }
 
-pub async fn handle_wispnet(stream: WispTransport, client: Arc<ClientEntry>) -> Result<()> {
-	client.attach_user(None);
+pub async fn handle_wispnet(
+	stream: WispTransport,
+	puter_user: Option<String>,
+	client: Arc<ClientEntry>,
+) -> Result<()> {
+	client.attach_user(puter_user);
 	if quota::admit(&client).await.is_err() {
 		return Ok(());
 	}
